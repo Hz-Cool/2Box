@@ -1,0 +1,96 @@
+name: Build 2Box
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # Detours 随仓库提供源码，需要先编出 lib.X86 / lib.X64 下的 detours.lib
+      - name: Build Detours (Win32 + x64)
+        shell: cmd
+        run: |
+          msbuild 3rdparty\Detours\vc\Detours.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir="%CD%\"
+          if errorlevel 1 exit /b 1
+          msbuild 3rdparty\Detours\vc\Detours.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\"
+          if errorlevel 1 exit /b 1
+
+      # MemoryDll 的 RpcClient.ixx 依赖 MIDL 生成的 service_h.h
+      - name: Build MIDL stubs (Win32 + x64)
+        shell: cmd
+        run: |
+          msbuild BuildIDL\BuildIDL.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir="%CD%\"
+          if errorlevel 1 exit /b 1
+          msbuild BuildIDL\BuildIDL.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\"
+          if errorlevel 1 exit /b 1
+
+      # Release 构建下 embed_dll.rc 引用 embed_dll\x86\MemoryDll32.dll 与 embed_dll\x64\MemoryDll64.dll
+      - name: Build embedded MemoryDll (Release Win32 + x64)
+        shell: cmd
+        run: |
+          msbuild MemoryDll\MemoryDll.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir="%CD%\"
+          if errorlevel 1 exit /b 1
+          msbuild MemoryDll\MemoryDll.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\"
+          if errorlevel 1 exit /b 1
+
+      - name: Build solution Release x64
+        shell: cmd
+        run: |
+          msbuild 2Box.sln /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\"
+          if errorlevel 1 exit /b 1
+
+      - name: Build solution Release x86
+        shell: cmd
+        run: |
+          msbuild 2Box.sln /p:Configuration=Release /p:Platform=x86 /p:SolutionDir="%CD%\"
+          if errorlevel 1 exit /b 1
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'artifacts'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          foreach ($arch in @('x64', 'x86')) {
+            $dst = Join-Path $out "2Box-$arch"
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            $src = Join-Path $env:GITHUB_WORKSPACE "bin\Release\$arch"
+            Copy-Item (Join-Path $src '2Box.exe') $dst -ErrorAction Stop
+            Copy-Item (Join-Path $src '2Box-cli.exe') $dst -ErrorAction Stop
+          }
+          Compress-Archive -Path (Join-Path $out '2Box-x64'), (Join-Path $out '2Box-x86') -DestinationPath (Join-Path $out '2Box-Release.zip') -Force
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: 2Box-Release
+          path: |
+            artifacts/2Box-x64/2Box.exe
+            artifacts/2Box-x64/2Box-cli.exe
+            artifacts/2Box-x86/2Box.exe
+            artifacts/2Box-x86/2Box-cli.exe
+            artifacts/2Box-Release.zip
+          if-no-files-found: error
+
+      - name: Create GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: gh release create "${{ github.ref_name }}" artifacts/2Box-Release.zip --generate-notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
