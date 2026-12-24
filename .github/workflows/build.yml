@@ -70,9 +70,15 @@ jobs:
           foreach ($arch in @('x64', 'x86')) {
             $dst = Join-Path $out "2Box-$arch"
             New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            $src = Join-Path $env:GITHUB_WORKSPACE "bin\Release\$arch"
-            Copy-Item (Join-Path $src '2Box.exe') $dst -ErrorAction Stop
-            Copy-Item (Join-Path $src '2Box-cli.exe') $dst -ErrorAction Stop
+            # Release 配置的 OutDir 为 $(SolutionDir)bin\$(PlatformTarget)\，不含 Release 层级
+            $src = Join-Path $env:GITHUB_WORKSPACE "bin\$arch"
+            foreach ($exe in @('2Box.exe', '2Box-cli.exe')) {
+              $file = Join-Path $src $exe
+              if (-not (Test-Path $file)) {
+                throw "Missing expected output: $file"
+              }
+              Copy-Item $file $dst -ErrorAction Stop
+            }
           }
           Compress-Archive -Path (Join-Path $out '2Box-x64'), (Join-Path $out '2Box-x86') -DestinationPath (Join-Path $out '2Box-Release.zip') -Force
 
