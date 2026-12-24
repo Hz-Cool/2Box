@@ -27,39 +27,39 @@ jobs:
       - name: Build Detours (Win32 + x64)
         shell: cmd
         run: |
-          msbuild 3rdparty\Detours\vc\Detours.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir="%CD%\"
+          msbuild 3rdparty\Detours\vc\Detours.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir="%CD%\\"
           if errorlevel 1 exit /b 1
-          msbuild 3rdparty\Detours\vc\Detours.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\"
+          msbuild 3rdparty\Detours\vc\Detours.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\\"
           if errorlevel 1 exit /b 1
 
       # MemoryDll 的 RpcClient.ixx 依赖 MIDL 生成的 service_h.h
       - name: Build MIDL stubs (Win32 + x64)
         shell: cmd
         run: |
-          msbuild BuildIDL\BuildIDL.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir="%CD%\"
+          msbuild BuildIDL\BuildIDL.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir="%CD%\\"
           if errorlevel 1 exit /b 1
-          msbuild BuildIDL\BuildIDL.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\"
+          msbuild BuildIDL\BuildIDL.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\\"
           if errorlevel 1 exit /b 1
 
       # Release 构建下 embed_dll.rc 引用 embed_dll\x86\MemoryDll32.dll 与 embed_dll\x64\MemoryDll64.dll
       - name: Build embedded MemoryDll (Release Win32 + x64)
         shell: cmd
         run: |
-          msbuild MemoryDll\MemoryDll.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir="%CD%\"
+          msbuild MemoryDll\MemoryDll.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir="%CD%\\"
           if errorlevel 1 exit /b 1
-          msbuild MemoryDll\MemoryDll.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\"
+          msbuild MemoryDll\MemoryDll.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\\"
           if errorlevel 1 exit /b 1
 
       - name: Build solution Release x64
         shell: cmd
         run: |
-          msbuild 2Box.sln /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\"
+          msbuild 2Box.sln /p:Configuration=Release /p:Platform=x64 /p:SolutionDir="%CD%\\"
           if errorlevel 1 exit /b 1
 
       - name: Build solution Release x86
         shell: cmd
         run: |
-          msbuild 2Box.sln /p:Configuration=Release /p:Platform=x86 /p:SolutionDir="%CD%\"
+          msbuild 2Box.sln /p:Configuration=Release /p:Platform=x86 /p:SolutionDir="%CD%\\"
           if errorlevel 1 exit /b 1
 
       - name: Collect artifacts
