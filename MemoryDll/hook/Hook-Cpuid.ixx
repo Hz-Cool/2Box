@@ -1,0 +1,408 @@
+module;
+#include <intrin.h>
+export module Hook:Cpuid;
+
+import "sys_defs.h";
+import std;
+import :Core;
+import GlobalData;
+
+namespace hook
+{
+	namespace
+	{
+		constexpr std::uint8_t CPUID_OP1 = 0x0F;
+		constexpr std::uint8_t CPUID_OP2 = 0xA2;
+		constexpr std::uint8_t INT3_OP = 0xCC;
+		constexpr std::uint8_t NOP_OP = 0x90;
+		constexpr ULONG LDR_DLL_NOTIFICATION_REASON_LOADED = 1;
+
+		struct LdrDllNotificationData
+		{
+			ULONG Flags;
+			struct
+			{
+				UNICODE_STRING* FullDllName;
+				UNICODE_STRING* BaseDllName;
+				PVOID DllBase;
+				ULONG SizeOfImage;
+			} Loaded;
+		};
+
+		class CpuidHookManager
+		{
+		public:
+			static CpuidHookManager& instance()
+			{
+				static CpuidHookManager manager;
+				return manager;
+			}
+
+			void install()
+			{
+				const global::Data& data = global::Data::get();
+				m_envFlag = data.envFlag();
+
+				HMODULE hSelf = nullptr;
+				if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				                       reinterpret_cast<LPCSTR>(&CpuidHookManager::selfAnchor), &hSelf))
+				{
+					getModuleRange(hSelf, m_selfBase, m_selfSize);
+				}
+				// ntdll 是 VEH 内部锁等运行时代码的所在地，跳过以避免异常处理期间重入
+				getModuleRange(GetModuleHandleW(L"ntdll.dll"), m_ntdllBase, m_ntdllSize);
+
+				initializeBrand();
+
+				m_vehHandle = AddVectoredExceptionHandler(1, &CpuidHookManager::vectoredHandler);
+				if (!m_vehHandle)
+				{
+					return;
+				}
+
+				registerDllNotification();
+				patchAllLoadedModules();
+			}
+
+		private:
+			CpuidHookManager() = default;
+			static void selfAnchor() noexcept {}
+
+			CpuidHookManager(const CpuidHookManager&) = delete;
+			CpuidHookManager& operator=(const CpuidHookManager&) = delete;
+
+			static void getModuleRange(HMODULE hModule, std::uintptr_t& base, std::size_t& size) noexcept
+			{
+				base = 0;
+				size = 0;
+				if (!hModule)
+				{
+					return;
+				}
+				const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hModule);
+				if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+				{
+					return;
+				}
+				const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(hModule) + dos->e_lfanew);
+				if (nt->Signature != IMAGE_NT_SIGNATURE)
+				{
+					return;
+				}
+				base = reinterpret_cast<std::uintptr_t>(hModule);
+				size = nt->OptionalHeader.SizeOfImage;
+			}
+
+			void initializeBrand()
+			{
+				int regs[4]{};
+				__cpuidex(regs, 0x80000000, 0);
+				if (static_cast<std::uint32_t>(regs[0]) < 0x80000004)
+				{
+					return;
+				}
+
+				char realBrand[49]{};
+				for (unsigned int leaf = 0x80000002; leaf <= 0x80000004; ++leaf)
+				{
+					__cpuidex(regs, static_cast<int>(leaf), 0);
+					std::memcpy(realBrand + (leaf - 0x80000002) * 16, regs, 16);
+				}
+				realBrand[48] = '\0';
+				const std::string_view real{realBrand};
+
+				char newBrand[48];
+				std::memset(newBrand, ' ', sizeof(newBrand));
+
+				const std::string prefix = std::format("2Box-{}", global::Data::get().envFlagNameA());
+				const std::size_t prefixLen = std::min(prefix.size(), sizeof(newBrand));
+				std::memcpy(newBrand, prefix.data(), prefixLen);
+
+				std::size_t start = 0;
+				while (start < real.size() && real[start] == ' ')
+				{
+					++start;
+				}
+				if (prefixLen < sizeof(newBrand) && start < real.size())
+				{
+					const std::size_t copyLen = std::min(real.size() - start, sizeof(newBrand) - prefixLen - 1);
+					std::memcpy(newBrand + prefixLen, real.data() + start, copyLen);
+				}
+				if (prefixLen < sizeof(newBrand))
+				{
+					newBrand[prefixLen] = '\0';
+				}
+
+				for (std::size_t i = 0; i < 12; ++i)
+				{
+					std::uint32_t value = 0;
+					std::memcpy(&value, newBrand + i * 4, 4);
+					m_brandRegs[i] = value;
+				}
+				m_hasBrand = true;
+			}
+
+			void registerDllNotification()
+			{
+				using Fn = NTSTATUS (NTAPI*)(ULONG, PVOID, PVOID, PVOID*);
+				const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+				if (!ntdll)
+				{
+					return;
+				}
+				const auto fn = reinterpret_cast<Fn>(GetProcAddress(ntdll, "LdrRegisterDllNotification"));
+				if (fn)
+				{
+					fn(0, &CpuidHookManager::dllNotificationCallback, this, &m_dllNotifyCookie);
+				}
+			}
+
+			static void CALLBACK dllNotificationCallback(ULONG reason, PVOID notificationData, PVOID context)
+			{
+				if (reason != LDR_DLL_NOTIFICATION_REASON_LOADED || !notificationData)
+				{
+					return;
+				}
+				const auto* info = static_cast<const LdrDllNotificationData*>(notificationData);
+				if (!info->Loaded.DllBase || !info->Loaded.SizeOfImage)
+				{
+					return;
+				}
+				static_cast<CpuidHookManager*>(context)->patchModule(
+					static_cast<const std::uint8_t*>(info->Loaded.DllBase), info->Loaded.SizeOfImage);
+			}
+
+			static LONG CALLBACK vectoredHandler(PEXCEPTION_POINTERS exceptionInfo)
+			{
+				return instance().handleException(exceptionInfo);
+			}
+
+			LONG handleException(PEXCEPTION_POINTERS exceptionInfo) noexcept
+			{
+				if (!exceptionInfo || !exceptionInfo->ExceptionRecord || !exceptionInfo->ContextRecord
+					|| exceptionInfo->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT)
+				{
+					return EXCEPTION_CONTINUE_SEARCH;
+				}
+
+				const auto address = reinterpret_cast<std::uintptr_t>(exceptionInfo->ExceptionRecord->ExceptionAddress);
+				{
+					AcquireSRWLockShared(&m_lock);
+					const bool isPatched = m_patched.contains(address);
+					ReleaseSRWLockShared(&m_lock);
+					if (!isPatched)
+					{
+						return EXCEPTION_CONTINUE_SEARCH;
+					}
+				}
+
+				CONTEXT* ctx = exceptionInfo->ContextRecord;
+				const unsigned int leaf = static_cast<unsigned int>(ctx->Eax);
+				const unsigned int subleaf = static_cast<unsigned int>(ctx->Ecx);
+
+				int regs[4]{};
+				__cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
+				applyEnv(leaf, subleaf, regs);
+
+				ctx->Eax = static_cast<DWORD>(regs[0]);
+				ctx->Ebx = static_cast<DWORD>(regs[1]);
+				ctx->Ecx = static_cast<DWORD>(regs[2]);
+				ctx->Edx = static_cast<DWORD>(regs[3]);
+#ifdef _WIN64
+				ctx->Rip = address + 2;
+#else
+				ctx->Eip = static_cast<DWORD>(address + 2);
+#endif
+				return EXCEPTION_CONTINUE_EXECUTION;
+			}
+
+			void applyEnv(unsigned int leaf, unsigned int /*subleaf*/, int (&regs)[4]) const noexcept
+			{
+				std::uint32_t a = static_cast<std::uint32_t>(regs[0]);
+				std::uint32_t b = static_cast<std::uint32_t>(regs[1]);
+				std::uint32_t c = static_cast<std::uint32_t>(regs[2]);
+				std::uint32_t d = static_cast<std::uint32_t>(regs[3]);
+
+				if (leaf >= 0x80000002 && leaf <= 0x80000004)
+				{
+					if (m_hasBrand)
+					{
+						const std::size_t index = static_cast<std::size_t>(leaf - 0x80000002) * 4;
+						a = m_brandRegs[index];
+						b = m_brandRegs[index + 1];
+						c = m_brandRegs[index + 2];
+						d = m_brandRegs[index + 3];
+					}
+				}
+				else if (leaf == 1)
+				{
+					// 只扰动 stepping 与 Initial APIC ID，不动特性位，避免影响 CPU 特性检测
+					a ^= static_cast<std::uint32_t>(m_envFlag & 0xF);
+					b ^= static_cast<std::uint32_t>(m_envFlag & 0xFF) << 24;
+				}
+				else if (leaf == 0xB)
+				{
+					// x2APIC ID
+					d ^= static_cast<std::uint32_t>(m_envFlag & 0xFFFF);
+				}
+
+				regs[0] = static_cast<int>(a);
+				regs[1] = static_cast<int>(b);
+				regs[2] = static_cast<int>(c);
+				regs[3] = static_cast<int>(d);
+			}
+
+			void patchAllLoadedModules()
+			{
+#ifdef _WIN64
+				const auto* peb = reinterpret_cast<const PEB*>(__readgsqword(0x60));
+#else
+				const auto* peb = reinterpret_cast<const PEB*>(__readfsdword(0x30));
+#endif
+				if (!peb || !peb->LoaderData)
+				{
+					return;
+				}
+
+				const LIST_ENTRY* head = &peb->LoaderData->InLoadOrderModuleList;
+				for (const LIST_ENTRY* entry = head->Flink; entry != head; entry = entry->Flink)
+				{
+					const auto* ldr = CONTAINING_RECORD(entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+					if (!ldr->DllBase || !ldr->SizeOfImage)
+					{
+						continue;
+					}
+					const auto base = reinterpret_cast<std::uintptr_t>(ldr->DllBase);
+					if (base >= m_selfBase && base < m_selfBase + m_selfSize)
+					{
+						continue;
+					}
+					patchModule(reinterpret_cast<const std::uint8_t*>(base), ldr->SizeOfImage);
+				}
+			}
+
+			void patchModule(const std::uint8_t* base, std::size_t imageSize)
+			{
+				if (!base || imageSize < sizeof(IMAGE_DOS_HEADER))
+				{
+					return;
+				}
+				const auto moduleBase = reinterpret_cast<std::uintptr_t>(base);
+				if ((m_selfSize != 0 && moduleBase >= m_selfBase && moduleBase < m_selfBase + m_selfSize)
+					|| (m_ntdllSize != 0 && moduleBase >= m_ntdllBase && moduleBase < m_ntdllBase + m_ntdllSize))
+				{
+					return;
+				}
+				const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+				if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0
+					|| static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS) > imageSize)
+				{
+					return;
+				}
+				const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+				if (nt->Signature != IMAGE_NT_SIGNATURE)
+				{
+					return;
+				}
+				const WORD sectionCount = nt->FileHeader.NumberOfSections;
+				const auto* sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(
+					reinterpret_cast<const std::uint8_t*>(&nt->OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader);
+				if (reinterpret_cast<const std::uint8_t*>(sections + sectionCount) > base + imageSize)
+				{
+					return;
+				}
+
+				for (WORD i = 0; i < sectionCount; ++i)
+				{
+					const IMAGE_SECTION_HEADER& section = sections[i];
+					if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0
+						|| section.VirtualAddress >= imageSize)
+					{
+						continue;
+					}
+					const std::size_t limit = imageSize - section.VirtualAddress;
+					const std::size_t virtualSize = section.Misc.VirtualSize ? section.Misc.VirtualSize : section.SizeOfRawData;
+					const std::size_t sectionSize = std::min(virtualSize, limit);
+					if (sectionSize < 2)
+					{
+						continue;
+					}
+					patchSection(base + section.VirtualAddress, sectionSize);
+				}
+			}
+
+			void patchSection(const std::uint8_t* begin, std::size_t size)
+			{
+				const std::uint8_t* end = begin + size;
+				const std::uint8_t* cursor = begin;
+				while (cursor + 2 <= end)
+				{
+					const std::uint8_t* next = static_cast<const std::uint8_t*>(
+						DetourCopyInstruction(nullptr, nullptr, const_cast<std::uint8_t*>(cursor), nullptr, nullptr));
+					if (!next || next <= cursor || next > end)
+					{
+						break;
+					}
+					if (cursor[0] == CPUID_OP1 && cursor[1] == CPUID_OP2 && next - cursor == 2)
+					{
+						patchSite(const_cast<std::uint8_t*>(cursor));
+					}
+					cursor = next;
+				}
+			}
+
+			void patchSite(std::uint8_t* site) noexcept
+			{
+				const auto address = reinterpret_cast<std::uintptr_t>(site);
+				AcquireSRWLockExclusive(&m_lock);
+				bool inserted = false;
+				try
+				{
+					inserted = m_patched.insert(address).second;
+				}
+				catch (...)
+				{
+					ReleaseSRWLockExclusive(&m_lock);
+					return;
+				}
+				if (!inserted)
+				{
+					ReleaseSRWLockExclusive(&m_lock);
+					return;
+				}
+
+				DWORD oldProtect = 0;
+				if (VirtualProtect(site, 2, PAGE_EXECUTE_READWRITE, &oldProtect))
+				{
+					site[0] = INT3_OP;
+					site[1] = NOP_OP;
+					DWORD tempProtect = 0;
+					VirtualProtect(site, 2, oldProtect, &tempProtect);
+					FlushInstructionCache(GetCurrentProcess(), site, 2);
+				}
+				else
+				{
+					m_patched.erase(address);
+				}
+				ReleaseSRWLockExclusive(&m_lock);
+			}
+
+			SRWLOCK m_lock{};
+			std::unordered_set<std::uintptr_t> m_patched;
+			std::array<std::uint32_t, 12> m_brandRegs{};
+			std::uint64_t m_envFlag{0};
+			std::uintptr_t m_selfBase{0};
+			std::size_t m_selfSize{0};
+			std::uintptr_t m_ntdllBase{0};
+			std::size_t m_ntdllSize{0};
+			bool m_hasBrand{false};
+			PVOID m_vehHandle{nullptr};
+			PVOID m_dllNotifyCookie{nullptr};
+		};
+	}
+
+	export void hook_cpuid()
+	{
+		CpuidHookManager::instance().install();
+	}
+}

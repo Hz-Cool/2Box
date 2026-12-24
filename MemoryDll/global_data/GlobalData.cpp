@@ -189,6 +189,32 @@ namespace global
 				return hKey;
 			}
 		};
+		initializeMachineGuid();
+	}
+
+	void Data::initializeMachineGuid()
+	{
+		// 写入私有 hive：NtQueryValueKey 优先查询此 hive，因此各环境读到的 MachineGuid 互不相同。
+		// 使用标准 GUID 格式（版本 4 变体），避免部分软件对格式做严格校验。
+		const std::uint64_t flag = m_envFlag;
+		const std::uint32_t d1 = static_cast<std::uint32_t>(flag);
+		const std::uint16_t d2 = static_cast<std::uint16_t>(flag >> 32);
+		const std::uint16_t d3 = static_cast<std::uint16_t>((flag >> 48) | 0x4000u);
+		const std::uint16_t d4 = static_cast<std::uint16_t>(((flag >> 16) ^ (flag >> 40)) | 0x8000u);
+		const std::uint32_t d5 = static_cast<std::uint32_t>(flag ^ (flag >> 29) ^ 0x9E3779B9u);
+		const std::uint16_t d6 = static_cast<std::uint16_t>((flag >> 8) ^ 0x5A3Cu);
+		const std::wstring guid = std::format(L"{:08X}-{:04X}-{:04X}-{:04X}-{:08X}{:04X}",
+		                                      d1, d2, d3, d4, d5, d6);
+
+		HKEY hKey = nullptr;
+		if (RegCreateKeyExW(m_appKey, L"SOFTWARE\\Microsoft\\Cryptography", 0, nullptr,
+		                    0, KEY_ALL_ACCESS, nullptr, &hKey, nullptr) == ERROR_SUCCESS)
+		{
+			RegSetValueExW(hKey, L"MachineGuid", 0, REG_SZ,
+			               reinterpret_cast<const BYTE*>(guid.c_str()),
+			               static_cast<DWORD>((guid.size() + 1) * sizeof(wchar_t)));
+			RegCloseKey(hKey);
+		}
 	}
 
 	void Data::initializeSelfPath()

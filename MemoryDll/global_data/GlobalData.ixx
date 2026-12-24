@@ -75,6 +75,7 @@ namespace global
 
 		void initializePrivilegesAbout();
 		void initializeRegistry();
+		void initializeMachineGuid();
 		void initializeSelfPath();
 		void initializeDllFullPath();
 		void initializeKnownFolderPath();

@@ -9,6 +9,8 @@ import :User32;
 import :Ole32;
 import :Iphlpapi;
 import :Netapi32;
+import :Cpuid;
+import :Hardware;
 
 namespace hook
 {
@@ -22,7 +24,10 @@ namespace hook
 		hook_ole32();
 		hook_iphlpapi();
 		hook_netapi32();
+		hook_hardware();
 		
 		HookManager::instance().installAll();
+		// 必须在 Detours 生成跳板之后打补丁，避免跳板复制进已改写的 INT3 字节
+		hook_cpuid();
 	}
 }

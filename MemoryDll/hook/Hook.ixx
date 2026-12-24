@@ -9,4 +9,6 @@ export import :User32;
 export import :Ole32;
 export import :Iphlpapi;
 export import :Netapi32;
+export import :Cpuid;
+export import :Hardware;
 export import :All;

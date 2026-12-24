@@ -200,7 +200,9 @@
     <ClCompile Include="global_data\GlobalData.ixx" />
     <ClCompile Include="hook\Hook-Advapi32.ixx" />
     <ClCompile Include="hook\Hook-All.ixx" />
+    <ClCompile Include="hook\Hook-Cpuid.ixx" />
     <ClCompile Include="hook\Hook-Core.ixx" />
+    <ClCompile Include="hook\Hook-Hardware.ixx" />
     <ClCompile Include="hook\Hook-Iphlpapi.ixx" />
     <ClCompile Include="hook\Hook-Kernel32.ixx" />
     <ClCompile Include="hook\Hook-Netapi32.ixx" />

@@ -410,6 +410,95 @@ namespace hook
 		return bRet;
 	}
 
+#pragma pack(push, 1)
+	struct MyStorageDeviceId
+	{
+		DWORD Type;
+		DWORD Association;
+		DWORD Set;
+		DWORD Status;
+		DWORD Length;
+		BYTE Identifier[1];
+	};
+
+	struct MyStorageDeviceIdDescriptor
+	{
+		DWORD Version;
+		DWORD Size;
+		DWORD NumberOfIdentifiers;
+		BYTE Identifiers[1];
+	};
+
+	struct MyStorageDeviceUniqueIdentifier
+	{
+		DWORD Version;
+		DWORD Size;
+		DWORD StorageDeviceIdOffset;
+		DWORD StorageDeviceOffset;
+		DWORD DriveLayoutSignatureOffset;
+	};
+#pragma pack(pop)
+
+	constexpr STORAGE_PROPERTY_ID MY_StorageDeviceIdProperty = static_cast<STORAGE_PROPERTY_ID>(2);
+	constexpr STORAGE_PROPERTY_ID MY_StorageDeviceUniqueIdProperty = static_cast<STORAGE_PROPERTY_ID>(3);
+
+	DWORD patch_storage_device_descriptor(BYTE* buffer, DWORD bufferSize, std::string_view flagName)
+	{
+		constexpr DWORD iMinLen = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+		if (bufferSize <= iMinLen)
+		{
+			return 0;
+		}
+		auto* sdn = reinterpret_cast<PSTORAGE_DEVICE_DESCRIPTOR>(buffer);
+		const DWORD rawLength = std::min<DWORD>(flagName.length(), bufferSize - iMinLen - 1);
+		if (rawLength == 0)
+		{
+			return 0;
+		}
+		const DWORD patchedSize = iMinLen + rawLength + 1;
+		sdn->Size = patchedSize;
+		sdn->RawPropertiesLength = rawLength + 1;
+		sdn->VendorIdOffset = 0;
+		sdn->ProductIdOffset = 0;
+		sdn->ProductRevisionOffset = 0;
+		sdn->SerialNumberOffset = iMinLen;
+
+		BYTE* pData = buffer + iMinLen;
+		memcpy(pData, flagName.data(), rawLength);
+		pData[rawLength] = 0;
+		return patchedSize;
+	}
+
+	void patch_storage_device_id_descriptor(BYTE* buffer, DWORD bufferSize, std::string_view flagName)
+	{
+		constexpr DWORD headerSize = FIELD_OFFSET(MyStorageDeviceIdDescriptor, Identifiers);
+		constexpr DWORD idHeaderSize = FIELD_OFFSET(MyStorageDeviceId, Identifier);
+		if (bufferSize < headerSize || flagName.empty())
+		{
+			return;
+		}
+		auto* desc = reinterpret_cast<MyStorageDeviceIdDescriptor*>(buffer);
+		const DWORD count = std::min(desc->NumberOfIdentifiers, 16ul);
+		DWORD offset = headerSize;
+		for (DWORD i = 0; i < count; ++i)
+		{
+			if (offset + idHeaderSize > bufferSize)
+			{
+				break;
+			}
+			auto* id = reinterpret_cast<MyStorageDeviceId*>(buffer + offset);
+			const DWORD available = bufferSize - offset - idHeaderSize;
+			const DWORD length = std::min(id->Length, available);
+			for (DWORD j = 0; j < length; ++j)
+			{
+				id->Identifier[j] = static_cast<BYTE>(flagName[j % flagName.size()])
+				                  ^ static_cast<BYTE>(0x5A + (i * 17 + j) % 31);
+			}
+			offset += idHeaderSize + length;
+			offset = (offset + 3) & ~3ul;
+		}
+	}
+
 	template <auto Trampoline>
 	std::optional<BOOL> Proc_IOCTL_STORAGE_QUERY_PROPERTY(HANDLE hDevice, DWORD dwIoControlCode,
 	                                                      LPVOID lpInBuffer, DWORD nInBufferSize,
@@ -425,11 +514,10 @@ namespace hook
 		{
 			return std::nullopt;
 		}
-		if (query->PropertyId != StorageDeviceProperty)
-		{
-			return std::nullopt;
-		}
-		if (nOutBufferSize < sizeof(STORAGE_DESCRIPTOR_HEADER))
+		const bool bSupported = query->PropertyId == StorageDeviceProperty
+		                     || query->PropertyId == MY_StorageDeviceIdProperty
+		                     || query->PropertyId == MY_StorageDeviceUniqueIdProperty;
+		if (!bSupported || nOutBufferSize < sizeof(STORAGE_DESCRIPTOR_HEADER))
 		{
 			return std::nullopt;
 		}
@@ -446,29 +534,36 @@ namespace hook
 		{
 			return bRet;
 		}
-		PSTORAGE_DEVICE_DESCRIPTOR sdn = static_cast<PSTORAGE_DEVICE_DESCRIPTOR>(lpOutBuffer);
+		BYTE* buffer = static_cast<BYTE*>(lpOutBuffer);
 		const std::string_view flagName = global::Data::get().envFlagNameA();
-		constexpr DWORD iMinLen = sizeof(STORAGE_DEVICE_DESCRIPTOR);
-		sdn->Size = std::min(sdn->Size, static_cast<DWORD>(flagName.length() + iMinLen));
-
-		if (nOutBufferSize <= iMinLen)
+		if (query->PropertyId == StorageDeviceProperty)
 		{
-			return bRet;
+			const DWORD patchedSize = patch_storage_device_descriptor(buffer, nOutBufferSize, flagName);
+			if (patchedSize && lpBytesReturned)
+			{
+				*lpBytesReturned = patchedSize;
+			}
 		}
-		DWORD bytesReturned = std::min(sdn->Size, nOutBufferSize);
-		if (lpBytesReturned)
+		else if (query->PropertyId == MY_StorageDeviceIdProperty)
 		{
-			*lpBytesReturned = bytesReturned;
+			patch_storage_device_id_descriptor(buffer, nOutBufferSize, flagName);
 		}
-		sdn->RawPropertiesLength = bytesReturned - iMinLen;
-		sdn->VendorIdOffset = 0;
-		sdn->ProductIdOffset = 0;
-		sdn->ProductRevisionOffset = 0;
-		sdn->SerialNumberOffset = iMinLen;
-
-		BYTE* pData = reinterpret_cast<BYTE*>(sdn) + iMinLen;
-		memcpy(pData, flagName.data(), sdn->RawPropertiesLength);
-		pData[sdn->RawPropertiesLength - 1] = 0;
+		else if (query->PropertyId == MY_StorageDeviceUniqueIdProperty
+		         && nOutBufferSize >= sizeof(MyStorageDeviceUniqueIdentifier))
+		{
+			auto* uid = reinterpret_cast<MyStorageDeviceUniqueIdentifier*>(buffer);
+			const DWORD size = std::min(uid->Size ? uid->Size : nOutBufferSize, nOutBufferSize);
+			if (uid->StorageDeviceIdOffset && uid->StorageDeviceIdOffset < size)
+			{
+				patch_storage_device_id_descriptor(buffer + uid->StorageDeviceIdOffset,
+				                                   size - uid->StorageDeviceIdOffset, flagName);
+			}
+			if (uid->StorageDeviceOffset && uid->StorageDeviceOffset < size)
+			{
+				patch_storage_device_descriptor(buffer + uid->StorageDeviceOffset,
+				                                size - uid->StorageDeviceOffset, flagName);
+			}
+		}
 		return bRet;
 	}
 
@@ -506,6 +601,134 @@ namespace hook
 		                  lpBytesReturned, lpOverlapped);
 	}
 
+	DWORD derive_volume_serial() noexcept
+	{
+		const std::uint64_t flag = global::Data::get().envFlag();
+		const DWORD serial = static_cast<DWORD>(flag ^ (flag >> 32) ^ 0x2B6F7832u);
+		return serial ? serial : 0x2B6F7832u;
+	}
+
+	std::wstring derive_volume_guid()
+	{
+		const std::uint64_t flag = global::Data::get().envFlag();
+		const std::uint32_t d1 = static_cast<std::uint32_t>(flag ^ 0x517CC1B7u);
+		const std::uint16_t d2 = static_cast<std::uint16_t>((flag >> 32) ^ 0x3C6Eu);
+		const std::uint16_t d3 = static_cast<std::uint16_t>((flag >> 48) | 0x4000u);
+		const std::uint16_t d4 = static_cast<std::uint16_t>(((flag >> 16) ^ (flag >> 40)) | 0x8000u);
+		const std::uint32_t d5 = static_cast<std::uint32_t>(flag ^ (flag >> 29) ^ 0x85EBCA6Bu);
+		const std::uint16_t d6 = static_cast<std::uint16_t>((flag >> 8) ^ 0xC2B2u);
+		return std::format(L"{:08X}-{:04X}-{:04X}-{:04X}-{:08X}{:04X}", d1, d2, d3, d4, d5, d6);
+	}
+
+	template <auto Trampoline>
+	BOOL WINAPI GetVolumeInformationA(__in_opt LPCSTR lpRootPathName,
+	                                  __out_opt LPSTR lpVolumeNameBuffer, __in DWORD nVolumeNameSize,
+	                                  __out_opt LPDWORD lpVolumeSerialNumber,
+	                                  __out_opt LPDWORD lpMaximumComponentLength, __out_opt LPDWORD lpFileSystemFlags,
+	                                  __out_opt LPSTR lpFileSystemNameBuffer, __in DWORD nFileSystemNameSize)
+	{
+		const BOOL ret = Trampoline(lpRootPathName, lpVolumeNameBuffer, nVolumeNameSize,
+		                            lpVolumeSerialNumber, lpMaximumComponentLength, lpFileSystemFlags,
+		                            lpFileSystemNameBuffer, nFileSystemNameSize);
+		if (ret && lpVolumeSerialNumber)
+		{
+			*lpVolumeSerialNumber = derive_volume_serial();
+		}
+		return ret;
+	}
+
+	template <auto Trampoline>
+	BOOL WINAPI GetVolumeInformationW(__in_opt LPCWSTR lpRootPathName,
+	                                  __out_opt LPWSTR lpVolumeNameBuffer, __in DWORD nVolumeNameSize,
+	                                  __out_opt LPDWORD lpVolumeSerialNumber,
+	                                  __out_opt LPDWORD lpMaximumComponentLength, __out_opt LPDWORD lpFileSystemFlags,
+	                                  __out_opt LPWSTR lpFileSystemNameBuffer, __in DWORD nFileSystemNameSize)
+	{
+		const BOOL ret = Trampoline(lpRootPathName, lpVolumeNameBuffer, nVolumeNameSize,
+		                            lpVolumeSerialNumber, lpMaximumComponentLength, lpFileSystemFlags,
+		                            lpFileSystemNameBuffer, nFileSystemNameSize);
+		if (ret && lpVolumeSerialNumber)
+		{
+			*lpVolumeSerialNumber = derive_volume_serial();
+		}
+		return ret;
+	}
+
+	template <auto Trampoline>
+	BOOL WINAPI GetVolumeInformationByHandleW(__in HANDLE hFile,
+	                                          __out_opt LPWSTR lpVolumeNameBuffer, __in DWORD nVolumeNameSize,
+	                                          __out_opt LPDWORD lpVolumeSerialNumber,
+	                                          __out_opt LPDWORD lpMaximumComponentLength, __out_opt LPDWORD lpFileSystemFlags,
+	                                          __out_opt LPWSTR lpFileSystemNameBuffer, __in DWORD nFileSystemNameSize)
+	{
+		const BOOL ret = Trampoline(hFile, lpVolumeNameBuffer, nVolumeNameSize,
+		                            lpVolumeSerialNumber, lpMaximumComponentLength, lpFileSystemFlags,
+		                            lpFileSystemNameBuffer, nFileSystemNameSize);
+		if (ret && lpVolumeSerialNumber)
+		{
+			*lpVolumeSerialNumber = derive_volume_serial();
+		}
+		return ret;
+	}
+
+	template <auto Trampoline>
+	BOOL WINAPI GetVolumeNameForVolumeMountPointW(__in LPCWSTR lpszVolumeMountPoint,
+	                                              __out_ecount(cchBufferLength) LPWSTR lpszVolumeName,
+	                                              __in DWORD cchBufferLength)
+	{
+		const BOOL ret = Trampoline(lpszVolumeMountPoint, lpszVolumeName, cchBufferLength);
+		if (ret && lpszVolumeName)
+		{
+			const std::wstring_view sv{lpszVolumeName};
+			const std::size_t left = sv.find(L'{');
+			const std::size_t right = left == std::wstring_view::npos ? std::wstring_view::npos : sv.find(L'}', left);
+			if (right != std::wstring_view::npos && right > left)
+			{
+				const std::wstring guid = derive_volume_guid();
+				if (guid.size() == right - left - 1)
+				{
+					std::memcpy(lpszVolumeName + left + 1, guid.data(), guid.size() * sizeof(wchar_t));
+				}
+			}
+		}
+		return ret;
+	}
+
+	template <auto Trampoline>
+	BOOL WINAPI GetVolumeNameForVolumeMountPointA(__in LPCSTR lpszVolumeMountPoint,
+	                                              __out_ecount(cchBufferLength) LPSTR lpszVolumeName,
+	                                              __in DWORD cchBufferLength)
+	{
+		const BOOL ret = Trampoline(lpszVolumeMountPoint, lpszVolumeName, cchBufferLength);
+		if (ret && lpszVolumeName)
+		{
+			const std::string_view sv{lpszVolumeName};
+			const std::size_t left = sv.find('{');
+			const std::size_t right = left == std::string_view::npos ? std::string_view::npos : sv.find('}', left);
+			if (right != std::string_view::npos && right > left)
+			{
+				const std::wstring wide = derive_volume_guid();
+				const std::string guid(wide.begin(), wide.end());
+				if (guid.size() == right - left - 1)
+				{
+					std::memcpy(lpszVolumeName + left + 1, guid.data(), guid.size());
+				}
+			}
+		}
+		return ret;
+	}
+
+	template <auto Trampoline>
+	BOOL WINAPI GetFileInformationByHandle(__in HANDLE hFile, __out LPBY_HANDLE_FILE_INFORMATION lpFileInformation)
+	{
+		const BOOL ret = Trampoline(hFile, lpFileInformation);
+		if (ret && lpFileInformation)
+		{
+			lpFileInformation->dwVolumeSerialNumber = derive_volume_serial();
+		}
+		return ret;
+	}
+
 	void hook_kernel32()
 	{
 		constexpr auto KERNEL32_LIB_NAME = utils::make_literal_name<L"kernel32.dll">();
@@ -527,5 +750,11 @@ namespace hook
 		CREATE_HOOK_BY_NAME(WinExec);
 		CREATE_HOOK_BY_NAME(OpenProcess);
 		CREATE_HOOK_BY_NAME(DeviceIoControl);
+		CREATE_HOOK_BY_NAME(GetVolumeInformationA);
+		CREATE_HOOK_BY_NAME(GetVolumeInformationW);
+		CREATE_HOOK_BY_NAME(GetVolumeInformationByHandleW);
+		CREATE_HOOK_BY_NAME(GetVolumeNameForVolumeMountPointA);
+		CREATE_HOOK_BY_NAME(GetVolumeNameForVolumeMountPointW);
+		CREATE_HOOK_BY_NAME(GetFileInformationByHandle);
 	}
 }
