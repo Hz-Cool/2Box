@@ -229,20 +229,30 @@ namespace hook
 				}
 
 				CONTEXT* ctx = exceptionInfo->ContextRecord;
+#ifdef _WIN64
+				const unsigned int leaf = static_cast<unsigned int>(ctx->Rax);
+				const unsigned int subleaf = static_cast<unsigned int>(ctx->Rcx);
+#else
 				const unsigned int leaf = static_cast<unsigned int>(ctx->Eax);
 				const unsigned int subleaf = static_cast<unsigned int>(ctx->Ecx);
+#endif
 
 				int regs[4]{};
 				__cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
 				applyEnv(leaf, subleaf, regs);
 
+#ifdef _WIN64
+				// CPUID 只写低 32 位，x64 下写入 64 位寄存器会自动零扩展高位
+				ctx->Rax = static_cast<DWORD64>(static_cast<DWORD>(regs[0]));
+				ctx->Rbx = static_cast<DWORD64>(static_cast<DWORD>(regs[1]));
+				ctx->Rcx = static_cast<DWORD64>(static_cast<DWORD>(regs[2]));
+				ctx->Rdx = static_cast<DWORD64>(static_cast<DWORD>(regs[3]));
+				ctx->Rip = address + 2;
+#else
 				ctx->Eax = static_cast<DWORD>(regs[0]);
 				ctx->Ebx = static_cast<DWORD>(regs[1]);
 				ctx->Ecx = static_cast<DWORD>(regs[2]);
 				ctx->Edx = static_cast<DWORD>(regs[3]);
-#ifdef _WIN64
-				ctx->Rip = address + 2;
-#else
 				ctx->Eip = static_cast<DWORD>(address + 2);
 #endif
 				return EXCEPTION_CONTINUE_EXECUTION;
