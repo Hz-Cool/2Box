@@ -302,14 +302,16 @@ namespace hook
 	void hook_hardware()
 	{
 		constexpr auto KERNEL32_LIB_NAME = utils::make_literal_name<L"kernel32.dll">();
+		// sysinfoapi.h 在 WIN32_LEAN_AND_MEAN 下未随 windows.h 引入，这里直接给出函数类型
+		using GetSystemFirmwareTableProc = UINT(WINAPI)(DWORD, DWORD, PVOID, DWORD);
 
 		create_hook_by_func_type<KERNEL32_LIB_NAME, utils::make_literal_name<"GetSystemFirmwareTableA">(),
-		                         decltype(::GetSystemFirmwareTableA)>().setHookFromGetter([&](auto trampolineConst)
+		                         GetSystemFirmwareTableProc>().setHookFromGetter([&](auto trampolineConst)
 		{
 			return HookInfo{&get_system_firmware_table<trampolineConst.value>};
 		});
 		create_hook_by_func_type<KERNEL32_LIB_NAME, utils::make_literal_name<"GetSystemFirmwareTableW">(),
-		                         decltype(::GetSystemFirmwareTableW)>().setHookFromGetter([&](auto trampolineConst)
+		                         GetSystemFirmwareTableProc>().setHookFromGetter([&](auto trampolineConst)
 		{
 			return HookInfo{&get_system_firmware_table<trampolineConst.value>};
 		});

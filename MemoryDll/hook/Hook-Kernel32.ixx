@@ -471,8 +471,8 @@ namespace hook
 
 	void patch_storage_device_id_descriptor(BYTE* buffer, DWORD bufferSize, std::string_view flagName)
 	{
-		constexpr DWORD headerSize = FIELD_OFFSET(MyStorageDeviceIdDescriptor, Identifiers);
-		constexpr DWORD idHeaderSize = FIELD_OFFSET(MyStorageDeviceId, Identifier);
+		constexpr DWORD headerSize = sizeof(MyStorageDeviceIdDescriptor) - sizeof(BYTE);
+		constexpr DWORD idHeaderSize = sizeof(MyStorageDeviceId) - sizeof(BYTE);
 		if (bufferSize < headerSize || flagName.empty())
 		{
 			return;

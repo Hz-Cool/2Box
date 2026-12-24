@@ -29,6 +29,38 @@ namespace hook
 			} Loaded;
 		};
 
+		// winternl.h 中的 _PEB / _LDR_DATA_TABLE_ENTRY 是精简版，缺少 InLoadOrderLinks 与 SizeOfImage，
+		// 这里按 Windows 实际布局定义最小结构，字段对齐由 std::uintptr_t 在 x86/x64 下自动保证
+		struct MyPebLdrData;
+		struct MyPeb
+		{
+			std::uint8_t reserved1[2];
+			std::uint8_t beingDebugged;
+			std::uint8_t reserved2[1];
+			std::uintptr_t reserved3[2];
+			MyPebLdrData* ldr;
+		};
+
+		struct MyPebLdrData
+		{
+			ULONG length;
+			BOOLEAN initialized;
+			std::uintptr_t ssHandle;
+			LIST_ENTRY inLoadOrderModuleList;
+			LIST_ENTRY inMemoryOrderModuleList;
+			LIST_ENTRY inInitializationOrderModuleList;
+		};
+
+		struct MyLdrDataTableEntry
+		{
+			LIST_ENTRY inLoadOrderLinks;
+			LIST_ENTRY inMemoryOrderLinks;
+			LIST_ENTRY inInitializationOrderLinks;
+			PVOID dllBase;
+			PVOID entryPoint;
+			ULONG sizeOfImage;
+		};
+
 		class CpuidHookManager
 		{
 		public:
@@ -255,29 +287,24 @@ namespace hook
 			void patchAllLoadedModules()
 			{
 #ifdef _WIN64
-				const auto* peb = reinterpret_cast<const PEB*>(__readgsqword(0x60));
+				const auto* peb = reinterpret_cast<const MyPeb*>(__readgsqword(0x60));
 #else
-				const auto* peb = reinterpret_cast<const PEB*>(__readfsdword(0x30));
+				const auto* peb = reinterpret_cast<const MyPeb*>(__readfsdword(0x30));
 #endif
-				if (!peb || !peb->LoaderData)
+				if (!peb || !peb->ldr)
 				{
 					return;
 				}
 
-				const LIST_ENTRY* head = &peb->LoaderData->InLoadOrderModuleList;
+				const LIST_ENTRY* head = &peb->ldr->inLoadOrderModuleList;
 				for (const LIST_ENTRY* entry = head->Flink; entry != head; entry = entry->Flink)
 				{
-					const auto* ldr = CONTAINING_RECORD(entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
-					if (!ldr->DllBase || !ldr->SizeOfImage)
+					const auto* ldr = CONTAINING_RECORD(entry, MyLdrDataTableEntry, inLoadOrderLinks);
+					if (!ldr->dllBase || !ldr->sizeOfImage)
 					{
 						continue;
 					}
-					const auto base = reinterpret_cast<std::uintptr_t>(ldr->DllBase);
-					if (base >= m_selfBase && base < m_selfBase + m_selfSize)
-					{
-						continue;
-					}
-					patchModule(reinterpret_cast<const std::uint8_t*>(base), ldr->SizeOfImage);
+					patchModule(static_cast<const std::uint8_t*>(ldr->dllBase), ldr->sizeOfImage);
 				}
 			}
 
