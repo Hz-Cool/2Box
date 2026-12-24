@@ -750,11 +750,14 @@ namespace hook
 		CREATE_HOOK_BY_NAME(WinExec);
 		CREATE_HOOK_BY_NAME(OpenProcess);
 		CREATE_HOOK_BY_NAME(DeviceIoControl);
-		CREATE_HOOK_BY_NAME(GetVolumeInformationA);
-		CREATE_HOOK_BY_NAME(GetVolumeInformationW);
-		CREATE_HOOK_BY_NAME(GetVolumeInformationByHandleW);
-		CREATE_HOOK_BY_NAME(GetVolumeNameForVolumeMountPointA);
-		CREATE_HOOK_BY_NAME(GetVolumeNameForVolumeMountPointW);
-		CREATE_HOOK_BY_NAME(GetFileInformationByHandle);
+		if (std::getenv("2BOX_DISABLE_NEW_HOOKS") == nullptr)
+		{
+			CREATE_HOOK_BY_NAME(GetVolumeInformationA);
+			CREATE_HOOK_BY_NAME(GetVolumeInformationW);
+			CREATE_HOOK_BY_NAME(GetVolumeInformationByHandleW);
+			CREATE_HOOK_BY_NAME(GetVolumeNameForVolumeMountPointA);
+			CREATE_HOOK_BY_NAME(GetVolumeNameForVolumeMountPointW);
+			CREATE_HOOK_BY_NAME(GetFileInformationByHandle);
+		}
 	}
 }

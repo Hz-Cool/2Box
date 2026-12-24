@@ -79,8 +79,9 @@ namespace hook
 		const ULONG result = Trampoline(AdapterInfo, SizePointer);
 		if (result == ERROR_SUCCESS)
 		{
-			const std::string guid = derive_adapter_guid();
-			const std::string tag = std::format("2Box:{}", global::Data::get().envFlagNameA());
+			const bool patchNames = std::getenv("2BOX_DISABLE_NEW_HOOKS") == nullptr;
+			const std::string guid = patchNames ? derive_adapter_guid() : std::string{};
+			const std::string tag = patchNames ? std::format("2Box:{}", global::Data::get().envFlagNameA()) : std::string{};
 			PIP_ADAPTER_INFO pCurrAddresses = AdapterInfo;
 			while (pCurrAddresses)
 			{
@@ -98,8 +99,11 @@ namespace hook
 						pCurrAddresses->Address[i] += address[i];
 					}
 				}
-				patch_adapter_name(pCurrAddresses->AdapterName, guid);
-				tag_name_a(pCurrAddresses->Description, tag);
+				if (patchNames)
+				{
+					patch_adapter_name(pCurrAddresses->AdapterName, guid);
+					tag_name_a(pCurrAddresses->Description, tag);
+				}
 
 				pCurrAddresses = pCurrAddresses->Next;
 			}
@@ -114,9 +118,9 @@ namespace hook
 		const ULONG result = Trampoline(Family, Flags, Reserved, AdapterAddresses, SizePointer);
 		if (result == ERROR_SUCCESS)
 		{
-			const std::string guid = derive_adapter_guid();
-			const std::string tagA = std::format("2Box:{}", global::Data::get().envFlagNameA());
-			const std::wstring tagW = std::format(L"2Box:{}", global::Data::get().envFlagName());
+			const bool patchNames = std::getenv("2BOX_DISABLE_NEW_HOOKS") == nullptr;
+			const std::string guid = patchNames ? derive_adapter_guid() : std::string{};
+			const std::wstring tagW = patchNames ? std::format(L"2Box:{}", global::Data::get().envFlagName()) : std::wstring{};
 			PIP_ADAPTER_ADDRESSES pCurrAddresses = AdapterAddresses;
 			while (pCurrAddresses)
 			{
@@ -134,9 +138,12 @@ namespace hook
 						pCurrAddresses->PhysicalAddress[i] += physicalAddress[i];
 					}
 				}
-				patch_adapter_name(pCurrAddresses->AdapterName, guid);
-				tag_name_w(pCurrAddresses->FriendlyName, tagW);
-				tag_name_w(pCurrAddresses->Description, tagW);
+				if (patchNames)
+				{
+					patch_adapter_name(pCurrAddresses->AdapterName, guid);
+					tag_name_w(pCurrAddresses->FriendlyName, tagW);
+					tag_name_w(pCurrAddresses->Description, tagW);
+				}
 
 				pCurrAddresses = pCurrAddresses->Next;
 			}

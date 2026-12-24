@@ -16,6 +16,22 @@ namespace hook
 		constexpr std::uint8_t INT3_OP = 0xCC;
 		constexpr std::uint8_t NOP_OP = 0x90;
 		constexpr ULONG LDR_DLL_NOTIFICATION_REASON_LOADED = 1;
+		constexpr const char* DISABLE_ENV_NAME = "2BOX_DISABLE_CPUID";
+
+		void log_diag(std::string_view message)
+		{
+			const std::wstring path = std::format(L"{}\\2box_cpuid.log", global::Data::get().rootPath());
+			const HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+			                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+			                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (file == INVALID_HANDLE_VALUE)
+			{
+				return;
+			}
+			DWORD written = 0;
+			WriteFile(file, message.data(), static_cast<DWORD>(message.size()), &written, nullptr);
+			CloseHandle(file);
+		}
 
 		struct LdrDllNotificationData
 		{
@@ -72,6 +88,11 @@ namespace hook
 
 			void install()
 			{
+				if (std::getenv(DISABLE_ENV_NAME) != nullptr)
+				{
+					log_diag("CPUID hook disabled by env\n");
+					return;
+				}
 				const global::Data& data = global::Data::get();
 				m_envFlag = data.envFlag();
 
@@ -93,7 +114,8 @@ namespace hook
 				}
 
 				registerDllNotification();
-				patchAllLoadedModules();
+				safePatchAllLoadedModules(*this);
+				log_diag(std::format("CPUID hook installed, envFlag={:016X}, patched={}\n", m_envFlag, m_patched.size()));
 			}
 
 		private:
@@ -200,8 +222,8 @@ namespace hook
 				{
 					return;
 				}
-				static_cast<CpuidHookManager*>(context)->patchModule(
-					static_cast<const std::uint8_t*>(info->Loaded.DllBase), info->Loaded.SizeOfImage);
+				safePatchModule(*static_cast<CpuidHookManager*>(context),
+				                static_cast<const std::uint8_t*>(info->Loaded.DllBase), info->Loaded.SizeOfImage);
 			}
 
 			static LONG CALLBACK vectoredHandler(PEXCEPTION_POINTERS exceptionInfo)
@@ -218,6 +240,8 @@ namespace hook
 				}
 
 				const auto address = reinterpret_cast<std::uintptr_t>(exceptionInfo->ExceptionRecord->ExceptionAddress);
+				CONTEXT* ctx = exceptionInfo->ContextRecord;
+				try
 				{
 					AcquireSRWLockShared(&m_lock);
 					const bool isPatched = m_patched.contains(address);
@@ -226,33 +250,45 @@ namespace hook
 					{
 						return EXCEPTION_CONTINUE_SEARCH;
 					}
-				}
 
-				CONTEXT* ctx = exceptionInfo->ContextRecord;
 #ifdef _WIN64
-				const unsigned int leaf = static_cast<unsigned int>(ctx->Rax);
-				const unsigned int subleaf = static_cast<unsigned int>(ctx->Rcx);
+					const unsigned int leaf = static_cast<unsigned int>(ctx->Rax);
+					const unsigned int subleaf = static_cast<unsigned int>(ctx->Rcx);
 #else
-				const unsigned int leaf = static_cast<unsigned int>(ctx->Eax);
-				const unsigned int subleaf = static_cast<unsigned int>(ctx->Ecx);
+					const unsigned int leaf = static_cast<unsigned int>(ctx->Eax);
+					const unsigned int subleaf = static_cast<unsigned int>(ctx->Ecx);
 #endif
 
-				int regs[4]{};
-				__cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
-				applyEnv(leaf, subleaf, regs);
+					int regs[4]{};
+					__cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
+					applyEnv(leaf, subleaf, regs);
 
 #ifdef _WIN64
-				// CPUID 只写低 32 位，x64 下写入 64 位寄存器会自动零扩展高位
-				ctx->Rax = static_cast<DWORD64>(static_cast<DWORD>(regs[0]));
-				ctx->Rbx = static_cast<DWORD64>(static_cast<DWORD>(regs[1]));
-				ctx->Rcx = static_cast<DWORD64>(static_cast<DWORD>(regs[2]));
-				ctx->Rdx = static_cast<DWORD64>(static_cast<DWORD>(regs[3]));
+					// CPUID 只写低 32 位，x64 下写入 64 位寄存器会自动零扩展高位
+					ctx->Rax = static_cast<DWORD64>(static_cast<DWORD>(regs[0]));
+					ctx->Rbx = static_cast<DWORD64>(static_cast<DWORD>(regs[1]));
+					ctx->Rcx = static_cast<DWORD64>(static_cast<DWORD>(regs[2]));
+					ctx->Rdx = static_cast<DWORD64>(static_cast<DWORD>(regs[3]));
+#else
+					ctx->Eax = static_cast<DWORD>(regs[0]);
+					ctx->Ebx = static_cast<DWORD>(regs[1]);
+					ctx->Ecx = static_cast<DWORD>(regs[2]);
+					ctx->Edx = static_cast<DWORD>(regs[3]);
+#endif
+					const unsigned int count = m_emulateCount.fetch_add(1, std::memory_order_relaxed);
+					if (count < 3)
+					{
+						log_diag(std::format("CPUID emulated leaf=0x{:08X} subleaf=0x{:08X} at 0x{:X}\n",
+						                     leaf, subleaf, address));
+					}
+				}
+				catch (...)
+				{
+					// 绝不因 VEH 内部异常导致目标进程 terminate
+				}
+#ifdef _WIN64
 				ctx->Rip = address + 2;
 #else
-				ctx->Eax = static_cast<DWORD>(regs[0]);
-				ctx->Ebx = static_cast<DWORD>(regs[1]);
-				ctx->Ecx = static_cast<DWORD>(regs[2]);
-				ctx->Edx = static_cast<DWORD>(regs[3]);
 				ctx->Eip = static_cast<DWORD>(address + 2);
 #endif
 				return EXCEPTION_CONTINUE_EXECUTION;
@@ -292,6 +328,30 @@ namespace hook
 				regs[1] = static_cast<int>(b);
 				regs[2] = static_cast<int>(c);
 				regs[3] = static_cast<int>(d);
+			}
+
+			static void safePatchAllLoadedModules(CpuidHookManager& self) noexcept
+			{
+				__try
+				{
+					self.patchAllLoadedModules();
+				}
+				__except (EXCEPTION_EXECUTE_HANDLER)
+				{
+					log_diag("SEH in patchAllLoadedModules\n");
+				}
+			}
+
+			static void safePatchModule(CpuidHookManager& self, const std::uint8_t* base, std::size_t imageSize) noexcept
+			{
+				__try
+				{
+					self.patchModule(base, imageSize);
+				}
+				__except (EXCEPTION_EXECUTE_HANDLER)
+				{
+					log_diag("SEH in patchModule\n");
+				}
 			}
 
 			void patchAllLoadedModules()
@@ -372,19 +432,29 @@ namespace hook
 			{
 				const std::uint8_t* end = begin + size;
 				const std::uint8_t* cursor = begin;
-				while (cursor + 2 <= end)
+				// 在局部零填充缓冲区中反汇编，避免 DetourCopyInstruction 读取越过节尾
+				std::uint8_t scratch[16]{};
+				while (cursor < end)
 				{
+					const std::size_t avail = static_cast<std::size_t>(end - cursor);
+					const std::size_t copyLen = std::min(avail, sizeof(scratch));
+					std::memcpy(scratch, cursor, copyLen);
+					if (copyLen < sizeof(scratch))
+					{
+						std::memset(scratch + copyLen, 0, sizeof(scratch) - copyLen);
+					}
 					const std::uint8_t* next = static_cast<const std::uint8_t*>(
-						DetourCopyInstruction(nullptr, nullptr, const_cast<std::uint8_t*>(cursor), nullptr, nullptr));
-					if (!next || next <= cursor || next > end)
+						DetourCopyInstruction(nullptr, nullptr, scratch, nullptr, nullptr));
+					const std::size_t instrLen = next ? static_cast<std::size_t>(next - scratch) : 0;
+					if (instrLen == 0 || instrLen > sizeof(scratch) || instrLen > avail)
 					{
 						break;
 					}
-					if (cursor[0] == CPUID_OP1 && cursor[1] == CPUID_OP2 && next - cursor == 2)
+					if (instrLen == 2 && cursor[0] == CPUID_OP1 && cursor[1] == CPUID_OP2)
 					{
 						patchSite(const_cast<std::uint8_t*>(cursor));
 					}
-					cursor = next;
+					cursor += instrLen;
 				}
 			}
 
@@ -426,6 +496,7 @@ namespace hook
 
 			SRWLOCK m_lock{};
 			std::unordered_set<std::uintptr_t> m_patched;
+			std::atomic<unsigned int> m_emulateCount{0};
 			std::array<std::uint32_t, 12> m_brandRegs{};
 			std::uint64_t m_envFlag{0};
 			std::uintptr_t m_selfBase{0};
